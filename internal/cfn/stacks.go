@@ -10,19 +10,17 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
 )
 
-// CloudFormationAPI abstracts CloudFormation calls for testability.
+// CloudFormationAPI is the CloudFormation surface used by this package.
 type CloudFormationAPI interface {
 	ListStacks(ctx context.Context, params *cloudformation.ListStacksInput, optFns ...func(*cloudformation.Options)) (*cloudformation.ListStacksOutput, error)
 	DescribeStacks(ctx context.Context, params *cloudformation.DescribeStacksInput, optFns ...func(*cloudformation.Options)) (*cloudformation.DescribeStacksOutput, error)
 	DeleteStack(ctx context.Context, params *cloudformation.DeleteStackInput, optFns ...func(*cloudformation.Options)) (*cloudformation.DeleteStackOutput, error)
 }
 
-// DefaultProtectedTag is the tag key used to mark stacks as deletion-protected.
-// Set the tag value to "true" on a stack to prevent cfn-cleanup from deleting it.
+// DefaultProtectedTag: set value "true" to skip deletion.
 const DefaultProtectedTag = "cfn-cleanup:protected"
 
-// MinPrefixLength is the minimum number of characters required for a prefix
-// to prevent accidental mass deletion.
+// MinPrefixLength is the minimum prefix length (safety guard).
 const MinPrefixLength = 2
 
 var activeStatuses = []types.StackStatus{
@@ -35,7 +33,7 @@ var activeStatuses = []types.StackStatus{
 	types.StackStatusImportRollbackComplete,
 }
 
-// ListAllStacks returns all active stacks, handling AWS pagination automatically.
+// ListAllStacks returns all active stacks (paginated).
 func ListAllStacks(ctx context.Context, client CloudFormationAPI) ([]types.StackSummary, error) {
 	var all []types.StackSummary
 	var nextToken *string
@@ -57,7 +55,7 @@ func ListAllStacks(ctx context.Context, client CloudFormationAPI) ([]types.Stack
 	return all, nil
 }
 
-// IsProtected returns true if the stack has the protection tag set to "true".
+// IsProtected reports whether the stack has the given tag set to "true".
 func IsProtected(ctx context.Context, client CloudFormationAPI, stackName, tagKey string) (bool, error) {
 	out, err := client.DescribeStacks(ctx, &cloudformation.DescribeStacksInput{
 		StackName: &stackName,
@@ -76,7 +74,7 @@ func IsProtected(ctx context.Context, client CloudFormationAPI, stackName, tagKe
 	return false, nil
 }
 
-// DeleteAndWait deletes a stack and blocks until deletion completes or times out (30 min).
+// DeleteAndWait deletes a stack and waits up to 30 min for completion.
 func DeleteAndWait(ctx context.Context, client *cloudformation.Client, stackName string) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
@@ -98,7 +96,9 @@ func DeleteAndWait(ctx context.Context, client *cloudformation.Client, stackName
 	}, 30*time.Minute)
 
 	if err != nil {
-		_, descErr := client.DescribeStacks(ctx, &cloudformation.DescribeStacksInput{
+		checkCtx, checkCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer checkCancel()
+		_, descErr := client.DescribeStacks(checkCtx, &cloudformation.DescribeStacksInput{
 			StackName: &stackName,
 		})
 		if descErr != nil && strings.Contains(descErr.Error(), "does not exist") {

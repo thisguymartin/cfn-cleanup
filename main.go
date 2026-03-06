@@ -27,7 +27,6 @@ func main() {
 
 	flag.Parse()
 
-	// Guard: minimum prefix length to prevent mass-deletion accidents.
 	if len(*prefix) < cfn.MinPrefixLength {
 		logger.Fatal("prefix must be at least 2 characters to prevent accidental mass deletion", "prefix", *prefix)
 	}
@@ -47,13 +46,11 @@ func main() {
 	client := cloudformation.NewFromConfig(awsCfg)
 	ctx := context.Background()
 
-	// Fetch all active stacks (handles pagination automatically).
 	allStacks, err := cfn.ListAllStacks(ctx, client)
 	if err != nil {
 		logger.Fatal("failed to list stacks", "error", err)
 	}
 
-	// Apply filters.
 	stacks := cfn.FilterByPrefix(allStacks, *prefix)
 	if *maxAge > 0 {
 		stacks = cfn.FilterByAge(stacks, *maxAge)
@@ -64,7 +61,6 @@ func main() {
 		return
 	}
 
-	// Display matching stacks.
 	fmt.Println()
 	for _, stack := range stacks {
 		logger.Info("Found stack",
@@ -75,27 +71,29 @@ func main() {
 	}
 	fmt.Printf("\n%d stack(s) match prefix %q\n\n", len(stacks), *prefix)
 
-	// Always preview what will happen — check protection tags for every matched stack.
-	// This runs whether the user passed --dry-run or --delete.
 	fmt.Println("Previewing changes...")
 	var toDelete []string
-	wouldSkip := 0
+	var skippedProtected, skippedError int
 	for _, stack := range stacks {
 		protected, err := cfn.IsProtected(ctx, client, *stack.StackName, cfn.DefaultProtectedTag)
 		if err != nil {
 			logger.Warn("Could not check protection tag, will skip", "stack", *stack.StackName, "error", err)
-			wouldSkip++
+			skippedError++
 			continue
 		}
 		if protected {
 			logger.Warn("Skip (protected)", "stack", *stack.StackName)
-			wouldSkip++
+			skippedProtected++
 		} else {
 			logger.Info("Would delete", "stack", *stack.StackName)
 			toDelete = append(toDelete, *stack.StackName)
 		}
 	}
-	fmt.Printf("\n%d would be deleted, %d would be skipped (protected)\n\n", len(toDelete), wouldSkip)
+	if skippedError > 0 {
+		fmt.Printf("\n%d would be deleted, %d would be skipped (protected), %d would be skipped (check failed)\n\n", len(toDelete), skippedProtected, skippedError)
+	} else {
+		fmt.Printf("\n%d would be deleted, %d would be skipped (protected)\n\n", len(toDelete), skippedProtected)
+	}
 
 	if *dryRun || !*deleteFlag {
 		if !*deleteFlag {
@@ -109,7 +107,6 @@ func main() {
 		return
 	}
 
-	// Confirmation prompt (skipped with --force).
 	if !*force {
 		fmt.Printf("Confirm deletion of %d stack(s) with prefix %q? (y/N): ", len(toDelete), *prefix)
 		var confirm string
@@ -120,7 +117,6 @@ func main() {
 		}
 	}
 
-	// Delete confirmed stacks concurrently.
 	conc := *concurrency
 	if conc < 1 {
 		conc = 1

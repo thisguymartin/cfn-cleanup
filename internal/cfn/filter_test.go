@@ -52,6 +52,30 @@ func TestFilterByPrefix_Empty(t *testing.T) {
 	if len(got) != 0 {
 		t.Errorf("expected empty result for nil input, got %d", len(got))
 	}
+
+	got = cfn.FilterByPrefix([]types.StackSummary{}, "dev-")
+	if len(got) != 0 {
+		t.Errorf("expected empty result for empty slice, got %d", len(got))
+	}
+}
+
+func TestFilterByPrefix_PreservesOrderAndContent(t *testing.T) {
+	now := time.Now()
+	stacks := []types.StackSummary{
+		makeSummary("dev-a", now),
+		makeSummary("dev-b", now),
+		makeSummary("prod-x", now),
+		makeSummary("dev-c", now),
+	}
+	got := cfn.FilterByPrefix(stacks, "dev-")
+	if len(got) != 3 {
+		t.Fatalf("got %d stacks, want 3", len(got))
+	}
+	for i, wantName := range []string{"dev-a", "dev-b", "dev-c"} {
+		if *got[i].StackName != wantName {
+			t.Errorf("got[%d].StackName = %q, want %q", i, *got[i].StackName, wantName)
+		}
+	}
 }
 
 func TestFilterByAge(t *testing.T) {
@@ -90,5 +114,32 @@ func TestFilterByAge_NilCreationTime(t *testing.T) {
 	got := cfn.FilterByAge(stacks, 5)
 	if len(got) != 0 {
 		t.Errorf("expected stack with nil CreationTime to be excluded, got %d", len(got))
+	}
+}
+
+func TestFilterByAge_EmptySlice(t *testing.T) {
+	got := cfn.FilterByAge(nil, 7)
+	if len(got) != 0 {
+		t.Errorf("FilterByAge(nil, 7) got %d, want 0", len(got))
+	}
+	got = cfn.FilterByAge([]types.StackSummary{}, 7)
+	if len(got) != 0 {
+		t.Errorf("FilterByAge(empty, 7) got %d, want 0", len(got))
+	}
+}
+
+func TestFilterByAge_BoundaryIncludedExcluded(t *testing.T) {
+	now := time.Now()
+	sevenDaysThirtyMinsAgo := now.Add(-7*24*time.Hour - 30*time.Minute)
+	stacks := []types.StackSummary{
+		makeSummary("old", sevenDaysThirtyMinsAgo),
+	}
+	got := cfn.FilterByAge(stacks, 7)
+	if len(got) != 1 {
+		t.Errorf("stack older than 7 days with maxAge=7: got %d, want 1", len(got))
+	}
+	got = cfn.FilterByAge(stacks, 8)
+	if len(got) != 0 {
+		t.Errorf("stack younger than 8 days with maxAge=8: got %d, want 0", len(got))
 	}
 }

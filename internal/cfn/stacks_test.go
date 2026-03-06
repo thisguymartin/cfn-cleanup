@@ -3,6 +3,7 @@ package cfn_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,15 +14,18 @@ import (
 
 // mockCFN implements CloudFormationAPI for testing.
 type mockCFN struct {
-	// ListStacks pages — each call returns the next page.
 	pages   []*cloudformation.ListStacksOutput
 	pageIdx int
+	listErr error
 
 	describeOutput *cloudformation.DescribeStacksOutput
 	describeErr    error
 }
 
 func (m *mockCFN) ListStacks(_ context.Context, _ *cloudformation.ListStacksInput, _ ...func(*cloudformation.Options)) (*cloudformation.ListStacksOutput, error) {
+	if m.listErr != nil {
+		return nil, m.listErr
+	}
 	if m.pageIdx >= len(m.pages) {
 		return &cloudformation.ListStacksOutput{}, nil
 	}
@@ -102,6 +106,19 @@ func TestListAllStacks_Empty(t *testing.T) {
 	}
 	if len(stacks) != 0 {
 		t.Errorf("expected 0 stacks, got %d", len(stacks))
+	}
+}
+
+func TestListAllStacks_ListError(t *testing.T) {
+	listErr := errors.New("list failed")
+	mock := &mockCFN{listErr: listErr}
+
+	_, err := cfn.ListAllStacks(context.Background(), mock)
+	if err == nil {
+		t.Fatal("expected error from ListStacks, got nil")
+	}
+	if !errors.Is(err, listErr) && !strings.Contains(err.Error(), "list failed") {
+		t.Errorf("error should wrap list failure: %v", err)
 	}
 }
 
@@ -205,5 +222,85 @@ func TestIsProtected_DescribeError(t *testing.T) {
 	_, err := cfn.IsProtected(context.Background(), mock, "my-stack", cfn.DefaultProtectedTag)
 	if err == nil {
 		t.Error("expected error from describe, got nil")
+	}
+}
+
+func TestIsProtected_TagValueNil(t *testing.T) {
+	tagKey := cfn.DefaultProtectedTag
+	mock := &mockCFN{
+		describeOutput: &cloudformation.DescribeStacksOutput{
+			Stacks: []types.Stack{
+				{Tags: []types.Tag{{Key: &tagKey, Value: nil}}},
+			},
+		},
+	}
+	protected, err := cfn.IsProtected(context.Background(), mock, "my-stack", cfn.DefaultProtectedTag)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if protected {
+		t.Error("tag with nil value should not protect")
+	}
+}
+
+func TestIsProtected_OtherTagsOnly(t *testing.T) {
+	otherKey := "Environment"
+	otherVal := "dev"
+	mock := &mockCFN{
+		describeOutput: &cloudformation.DescribeStacksOutput{
+			Stacks: []types.Stack{
+				{Tags: []types.Tag{{Key: &otherKey, Value: &otherVal}}},
+			},
+		},
+	}
+	protected, err := cfn.IsProtected(context.Background(), mock, "my-stack", cfn.DefaultProtectedTag)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if protected {
+		t.Error("stack without protection tag should not be protected")
+	}
+}
+
+func TestIsProtected_ProtectionAmongOtherTags(t *testing.T) {
+	protKey := cfn.DefaultProtectedTag
+	protVal := "true"
+	otherKey := "Env"
+	otherVal := "staging"
+	mock := &mockCFN{
+		describeOutput: &cloudformation.DescribeStacksOutput{
+			Stacks: []types.Stack{
+				{Tags: []types.Tag{
+					{Key: &otherKey, Value: &otherVal},
+					{Key: &protKey, Value: &protVal},
+				}},
+			},
+		},
+	}
+	protected, err := cfn.IsProtected(context.Background(), mock, "my-stack", cfn.DefaultProtectedTag)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !protected {
+		t.Error("stack with protection tag among others should be protected")
+	}
+}
+
+func TestIsProtected_CustomTagKey(t *testing.T) {
+	customKey := "myapp:no-delete"
+	customVal := "true"
+	mock := &mockCFN{
+		describeOutput: &cloudformation.DescribeStacksOutput{
+			Stacks: []types.Stack{
+				{Tags: []types.Tag{{Key: &customKey, Value: &customVal}}},
+			},
+		},
+	}
+	protected, err := cfn.IsProtected(context.Background(), mock, "my-stack", customKey)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !protected {
+		t.Error("custom tag key with value true should protect")
 	}
 }

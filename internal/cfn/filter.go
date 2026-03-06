@@ -7,7 +7,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
 )
 
-// FilterByPrefix returns stacks whose name starts with the given prefix.
+// FilterByPrefix returns stacks with names starting with prefix.
 func FilterByPrefix(stacks []types.StackSummary, prefix string) []types.StackSummary {
 	var result []types.StackSummary
 	for _, s := range stacks {
@@ -18,8 +18,7 @@ func FilterByPrefix(stacks []types.StackSummary, prefix string) []types.StackSum
 	return result
 }
 
-// FilterByAge returns stacks older than maxAgeDays.
-// If maxAgeDays is 0, all stacks are returned unchanged.
+// FilterByAge returns stacks older than maxAgeDays; 0 means no filter.
 func FilterByAge(stacks []types.StackSummary, maxAgeDays int) []types.StackSummary {
 	if maxAgeDays == 0 {
 		return stacks
