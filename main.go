@@ -4,122 +4,154 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"os"
 	"strings"
-	"time"
+	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/cloudformation"
-	"github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
 	logger "github.com/charmbracelet/log"
+
+	"thisguymartin/cfn-cleanup/internal/cfn"
 )
 
 func main() {
-	prefix := flag.String("prefix", "thisguymartin-pit", "Stack name prefix to match")
-	region := flag.String("region", "", "AWS region (optional, defaults to AWS_REGION env var)")
-	delete := flag.Bool("delete", false, "Delete matching stacks")
+	prefix := flag.String("prefix", "thisguymartin-pit", "Stack name prefix to match (min 2 chars)")
+	region := flag.String("region", "", "AWS region (defaults to AWS_REGION env var or ~/.aws/config)")
+	profile := flag.String("profile", "", "AWS named profile to use")
+	deleteFlag := flag.Bool("delete", false, "Delete matching stacks")
+	dryRun := flag.Bool("dry-run", false, "Preview what would be deleted (checks protection tags, no changes made)")
+	force := flag.Bool("force", false, "Skip confirmation prompt when deleting (useful for CI)")
+	maxAge := flag.Int("max-age", 0, "Only target stacks older than N days (0 = no age filter)")
+	concurrency := flag.Int("concurrency", 1, "Number of stacks to delete in parallel")
 
 	flag.Parse()
 
-	cfg, err := config.LoadDefaultConfig(context.TODO(), config.WithRegion(*region))
-	if err != nil {
-		logger.Fatal("unable to load SDK config", "error", err)
-		panic(err)
+	if len(*prefix) < cfn.MinPrefixLength {
+		logger.Fatal("prefix must be at least 2 characters to prevent accidental mass deletion", "prefix", *prefix)
 	}
 
-	client := cloudformation.NewFromConfig(cfg)
-	output, err := client.ListStacks(context.TODO(), &cloudformation.ListStacksInput{
-		StackStatusFilter: []types.StackStatus{
-			types.StackStatusCreateComplete,
-			types.StackStatusCreateInProgress,
-			types.StackStatusRollbackComplete,
-			types.StackStatusRollbackFailed,
-			types.StackStatusUpdateRollbackFailed,
-			types.StackStatusUpdateComplete,
-			types.StackStatusImportRollbackComplete,
-		},
-	})
-
-	if err != nil {
-		logger.Fatal("failed to list stacks:", "error", err)
-		panic(err)
+	cfgOpts := []func(*config.LoadOptions) error{
+		config.WithRegion(*region),
+	}
+	if *profile != "" {
+		cfgOpts = append(cfgOpts, config.WithSharedConfigProfile(*profile))
 	}
 
-	stacksToDelete := []types.StackSummary{}
+	awsCfg, err := config.LoadDefaultConfig(context.TODO(), cfgOpts...)
+	if err != nil {
+		logger.Fatal("unable to load AWS SDK config", "error", err)
+	}
 
-	for _, stack := range output.StackSummaries {
-		if strings.HasPrefix(*stack.StackName, *prefix) {
-			logger.Info("Stack Name: ", "StackName", *stack.StackName)
-			logger.Info("Stack ID: ", "StackId", *stack.StackId)
-			logger.Info("Stack Status: ", "StackStatus", stack.StackStatus)
-			logger.Info("Creation Time: ", "CreationTime", stack.CreationTime)
-			if stack.LastUpdatedTime != nil {
-				logger.Info("Last Updated: ", "LastUpdatedTime", stack.LastUpdatedTime)
-			}
-			logger.Info("-------------------")
+	client := cloudformation.NewFromConfig(awsCfg)
+	ctx := context.Background()
 
-			stacksToDelete = append(stacksToDelete, stack)
-		} else {
-			logger.Debug("Skipping based on Prefix filtering", "StackName", *stack.StackName)
+	allStacks, err := cfn.ListAllStacks(ctx, client)
+	if err != nil {
+		logger.Fatal("failed to list stacks", "error", err)
+	}
+
+	stacks := cfn.FilterByPrefix(allStacks, *prefix)
+	if *maxAge > 0 {
+		stacks = cfn.FilterByAge(stacks, *maxAge)
+	}
+
+	if len(stacks) == 0 {
+		logger.Info("No matching stacks found", "prefix", *prefix)
+		return
+	}
+
+	fmt.Println()
+	for _, stack := range stacks {
+		logger.Info("Found stack",
+			"name", *stack.StackName,
+			"status", stack.StackStatus,
+			"created", stack.CreationTime,
+		)
+	}
+	fmt.Printf("\n%d stack(s) match prefix %q\n\n", len(stacks), *prefix)
+
+	fmt.Println("Previewing changes...")
+	var toDelete []string
+	var skippedProtected, skippedError int
+	for _, stack := range stacks {
+		protected, err := cfn.IsProtected(ctx, client, *stack.StackName, cfn.DefaultProtectedTag)
+		if err != nil {
+			logger.Warn("Could not check protection tag, will skip", "stack", *stack.StackName, "error", err)
+			skippedError++
+			continue
 		}
-
+		if protected {
+			logger.Warn("Skip (protected)", "stack", *stack.StackName)
+			skippedProtected++
+		} else {
+			logger.Info("Would delete", "stack", *stack.StackName)
+			toDelete = append(toDelete, *stack.StackName)
+		}
+	}
+	if skippedError > 0 {
+		fmt.Printf("\n%d would be deleted, %d would be skipped (protected), %d would be skipped (check failed)\n\n", len(toDelete), skippedProtected, skippedError)
+	} else {
+		fmt.Printf("\n%d would be deleted, %d would be skipped (protected)\n\n", len(toDelete), skippedProtected)
 	}
 
-	if *delete && len(stacksToDelete) > 0 {
-		logger.Warn(fmt.Sprintf("Are you sure you want to delete %d stacks matching prefix '%s'? (y/N): ", len(stacksToDelete), *prefix))
+	if *dryRun || !*deleteFlag {
+		if !*deleteFlag {
+			logger.Info("Run with -delete to delete, or -dry-run to preview without deleting.")
+		}
+		return
+	}
+
+	if len(toDelete) == 0 {
+		logger.Info("Nothing to delete")
+		return
+	}
+
+	if !*force {
+		fmt.Printf("Confirm deletion of %d stack(s) with prefix %q? (y/N): ", len(toDelete), *prefix)
 		var confirm string
 		fmt.Scanln(&confirm)
-
-		if strings.ToLower(confirm) == "y" {
-			for _, stack := range stacksToDelete {
-				logger.Info("Deleting stack", "StackName", *stack.StackName)
-				err := deleteStack(context.TODO(), client, *stack.StackName)
-				if err != nil {
-					logger.Error("Failed to delete stack", "StackName", *stack.StackName, "error", err)
-					continue
-				}
-				logger.Info("Successfully deleted stack", "StackName", *stack.StackName)
-			}
-		} else {
-			logger.Info("Stack deletion cancelled")
+		if strings.ToLower(confirm) != "y" {
+			logger.Info("Deletion cancelled")
+			return
 		}
 	}
-}
 
-func deleteStack(ctx context.Context, client *cloudformation.Client, stackName string) error {
-	// Create a context with a longer timeout (30 minutes)
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
-	defer cancel()
-
-	_, err := client.DeleteStack(ctx, &cloudformation.DeleteStackInput{
-		StackName: &stackName,
-	})
-	if err != nil {
-		return fmt.Errorf("failed to delete stack %s: %w", stackName, err)
+	conc := *concurrency
+	if conc < 1 {
+		conc = 1
 	}
 
-	// Wait for the stack to be deleted with custom waiter options
-	waiter := cloudformation.NewStackDeleteCompleteWaiter(client, func(o *cloudformation.StackDeleteCompleteWaiterOptions) {
-		o.MinDelay = time.Second * 15
-		o.MaxDelay = time.Second * 30
-	})
+	sem := make(chan struct{}, conc)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	failed := 0
 
-	err = waiter.Wait(ctx, &cloudformation.DescribeStacksInput{
-		StackName: &stackName,
-	}, 30*time.Minute) // 30 minute timeout
+	for _, stackName := range toDelete {
+		stackName := stackName
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
 
-	if err != nil {
-		// Check if the stack is already deleted
-		_, descErr := client.DescribeStacks(ctx, &cloudformation.DescribeStacksInput{
-			StackName: &stackName,
-		})
-		if descErr != nil {
-			// If we can't find the stack, it's successfully deleted
-			if strings.Contains(descErr.Error(), "does not exist") {
-				return nil
+			logger.Info("Deleting", "stack", stackName)
+			if err := cfn.DeleteAndWait(ctx, client, stackName); err != nil {
+				logger.Error("Failed to delete", "stack", stackName, "error", err)
+				mu.Lock()
+				failed++
+				mu.Unlock()
+				return
 			}
-		}
-		return fmt.Errorf("failed to wait for stack deletion %s: %w", stackName, err)
+			logger.Info("Deleted", "stack", stackName)
+		}()
+	}
+	wg.Wait()
+
+	if failed > 0 {
+		logger.Error(fmt.Sprintf("%d stack(s) failed to delete", failed))
+		os.Exit(1)
 	}
 
-	return nil
+	logger.Info("Done")
 }
